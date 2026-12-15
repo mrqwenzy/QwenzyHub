@@ -1,9 +1,6 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Net = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"))
-local RegisterHitEvent = Net:RemoteEvent("RegisterHit", true)
-
 local ValidLimbNames = {
 	RightUpperArm = true,
 	RightLowerArm = true,
@@ -24,23 +21,62 @@ local ValidLimbNames = {
 	ModelHitbox = true,
 }
 
-local HitThread = coroutine.create(function()
-	local Token = tostring(Players.LocalPlayer.UserId):sub(2, 4) .. tostring(coroutine.running()):sub(11, 15)
+local LimbPriority = {
+	"ModelHitbox",
+	"Head",
+	"UpperTorso",
+	"Torso",
+	"LowerTorso",
+	"RightHand",
+	"LeftHand",
+	"RightUpperArm",
+	"LeftUpperArm",
+	"RightLowerArm",
+	"LeftLowerArm",
+	"RightUpperLeg",
+	"LeftUpperLeg",
+	"RightLowerLeg",
+	"LeftLowerLeg",
+	"RightFoot",
+	"LeftFoot",
+}
 
-	RegisterHitEvent:FireServer(Token)
+local RegisterHitEvent
+local HitThread
+local InitError
+local Sending = false
 
-	while true do
-		local TargetLimb, HitData = coroutine.yield()
-		RegisterHitEvent:FireServer(TargetLimb, HitData, nil, Token)
+local function Initialize()
+	local Ok, Err = pcall(function()
+		local Net = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"))
+		RegisterHitEvent = Net:RemoteEvent("RegisterHit", true)
+		assert(RegisterHitEvent and type(RegisterHitEvent.FireServer) == "function", "RegisterHit remote unavailable")
+
+		HitThread = coroutine.create(function()
+			local Token = tostring(Players.LocalPlayer.UserId):sub(2, 4)
+				.. tostring(coroutine.running()):sub(11, 15)
+
+			RegisterHitEvent:FireServer(Token)
+
+			while true do
+				local TargetLimb, HitData = coroutine.yield()
+				RegisterHitEvent:FireServer(TargetLimb, HitData, nil, Token)
+			end
+		end)
+
+		local Started, StartError = coroutine.resume(HitThread)
+		assert(Started, StartError)
+	end)
+
+	if not Ok then
+		InitError = tostring(Err)
+		warn("[Qwenzy] Hitter initialization failed: " .. InitError)
 	end
-end)
-
-local Started, StartError = coroutine.resume(HitThread)
-if not Started then
-	warn("[Qwenzy] Could not initialize hit registration: " .. tostring(StartError))
 end
 
-local function AddTargetParts(Target, Parts, Seen)
+task.defer(Initialize)
+
+local function AddTargetPart(Target, Parts, Seen)
 	if typeof(Target) ~= "Instance" then
 		return
 	end
@@ -57,39 +93,55 @@ local function AddTargetParts(Target, Parts, Seen)
 		return
 	end
 
-	for LimbName in pairs(ValidLimbNames) do
+	for _, LimbName in ipairs(LimbPriority) do
 		local Part = Target:FindFirstChild(LimbName, true)
 		if Part and Part:IsA("BasePart") and not Seen[Part] then
 			Seen[Part] = true
 			table.insert(Parts, Part)
+			return
 		end
 	end
 end
 
 local function SendHit(Target)
+	if not RegisterHitEvent or not HitThread then
+		return false, InitError or "Hitter is still initializing."
+	end
+	if coroutine.status(HitThread) ~= "suspended" then
+		return false, "Hit registration thread is unavailable."
+	end
+	if Sending then
+		return false, "Hit registration is busy."
+	end
+
 	local Parts = {}
 	local Seen = {}
-
 	if typeof(Target) == "table" then
 		for _, Item in ipairs(Target) do
-			AddTargetParts(type(Item) == "table" and Item.Model or Item, Parts, Seen)
+			AddTargetPart(type(Item) == "table" and Item.Model or Item, Parts, Seen)
 		end
 	else
-		AddTargetParts(Target, Parts, Seen)
+		AddTargetPart(Target, Parts, Seen)
 	end
 
 	if #Parts == 0 then
 		return false, "No supported hit parts found on target."
 	end
 
+	Sending = true
 	for _, Part in ipairs(Parts) do
-		RegisterHitEvent:FireServer(Part)
+		local Ok, Err = pcall(RegisterHitEvent.FireServer, RegisterHitEvent, Part)
+		if not Ok then
+			Sending = false
+			return false, tostring(Err)
+		end
 	end
 
 	local PrimaryPart = table.remove(Parts, 1)
 	task.wait()
 
 	local Resumed, ResumeError = coroutine.resume(HitThread, PrimaryPart, Parts)
+	Sending = false
 	if not Resumed then
 		warn("[Qwenzy] Hit registration failed: " .. tostring(ResumeError))
 		return false, tostring(ResumeError)

@@ -95,9 +95,9 @@ function Autofarm.Build(Tab, App)
 		end
 
 		RAM.LastSlowAttack = os.clock()
-		local Ok, Err = pcall(App.Modules.Hitter.SendHit, Target)
-		if not Ok then
-			SetStatus("AttackError: " .. tostring(Err))
+		local Ok, Sent, Err = pcall(App.Modules.Hitter.SendHit, Target)
+		if not Ok or Sent ~= true then
+			SetStatus("AttackError: " .. tostring(Ok and Err or Sent))
 		end
 	end
 
