@@ -25,8 +25,7 @@ local ValidLimbNames = {
 }
 
 local HitThread = coroutine.create(function()
-	local Token = tostring(Players.LocalPlayer.UserId):sub(2, 4)
-		.. tostring(coroutine.running()):sub(11, 15)
+	local Token = tostring(Players.LocalPlayer.UserId):sub(2, 4) .. tostring(coroutine.running()):sub(11, 15)
 
 	RegisterHitEvent:FireServer(Token)
 
