@@ -1,233 +1,267 @@
-local Combat = {}
+local Autofarm = {}
 
-function Combat.Build(Tab, App)
-	if App._CombatBuilt then
-		return App._CombatBuilt
+function Autofarm.Build(Tab, App)
+	if App._AutofarmBuilt then
+		return App._AutofarmBuilt
 	end
 
-	App.State.Autofarm = {
-		Type = "Level",
-		Active = false,
-	}
+	local FarmState = App.State.Autofarm or {}
+	FarmState.Type = "Level"
+	FarmState.Active = FarmState.Active == true
+	FarmState.FlySpeed = math.clamp(tonumber(FarmState.FlySpeed) or 300, 1, 350)
+	FarmState.HeightAboveTarget = math.clamp(tonumber(FarmState.HeightAboveTarget) or 20, 5, 50)
+	FarmState.Target = nil
+	FarmState.InRange = false
+	App.State.Autofarm = FarmState
 
 	local RAM = {
 		Target = nil,
 		CurrentQuest = nil,
 		RequiredEnemy = nil,
 		Status = "Idle",
+		LastSlowAttack = 0,
 	}
 
-	local Services = {
-		Players = game:GetService("Players"),
-		ReplicatedStorage = game:GetService("ReplicatedStorage"),
-		RunService = game:GetService("RunService"),
-	}
-
-	local Player = Services.Players.LocalPlayer
+	local Players = game:GetService("Players")
+	local RunService = game:GetService("RunService")
+	local Player = Players.LocalPlayer
 	local QuestManager = App.Modules.QuestManager
+	local FarmSection = Tab:Section({ Title = "Autofarm" })
+	local StatusParagraph = FarmSection:Paragraph({
+		Title = "Status",
+		Desc = "Idle",
+	})
 
-	-- ============================================================
-	-- Detection
-	-- ============================================================
-	local function GetCurrentQuest()
-		return QuestManager.IsActive() and QuestManager.GetState().QuestName or nil
+	local function SetStatus(Status)
+		if RAM.Status ~= Status then
+			RAM.Status = Status
+			StatusParagraph:SetDesc(Status)
+		end
 	end
 
-	local function GetRequiredEnemy()
-		return QuestManager.GetEnemy()
+	local function GetHoverPosition(MobRoot)
+		return MobRoot.Position + Vector3.new(0, FarmState.HeightAboveTarget, 4)
 	end
 
-	local function IsValidTarget(target, requiredEnemy)
-		return target
-			and target.Parent
-			and target.Name == requiredEnemy
-			and target:FindFirstChildOfClass("Humanoid")
-			and target.Humanoid.Health > 0
+	local function IsValidTarget(Target, RequiredEnemy)
+		local Humanoid = Target and Target:FindFirstChildOfClass("Humanoid")
+		return Target
+			and Target.Parent
+			and Target.Name == RequiredEnemy
+			and Humanoid
+			and Humanoid.Health > 0
 	end
 
 	local function GetTarget()
-		local requiredEnemy = GetRequiredEnemy()
-		if not requiredEnemy then
+		local RequiredEnemy = QuestManager.GetEnemy()
+		if not RequiredEnemy then
 			return nil
 		end
-
-		if IsValidTarget(RAM.Target, requiredEnemy) then
+		if IsValidTarget(RAM.Target, RequiredEnemy) then
 			return RAM.Target
 		end
-
-		local enemy = QuestManager.FindNearestEnemy()
-		RAM.Target = enemy
-		return enemy
+		RAM.Target = QuestManager.FindNearestEnemy()
+		return RAM.Target
 	end
 
-	-- ============================================================
-	-- Actions
-	-- ============================================================
-	local function MoveToTarget(Target)
-		local char = Player.Character
-		local root = char and char:FindFirstChild("HumanoidRootPart")
-		local mobRoot = Target and Target:FindFirstChild("HumanoidRootPart")
-		if root and mobRoot then
-			root.CFrame = CFrame.new(mobRoot.Position + Vector3.new(0, 3, 4))
+	local function MoveToTarget(Target, DeltaTime)
+		local Character = Player.Character
+		local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+		local MobRoot = Target and Target:FindFirstChild("HumanoidRootPart")
+		if not Root or not MobRoot then
+			return
 		end
+
+		local Destination = GetHoverPosition(MobRoot)
+		local Offset = Destination - Root.Position
+		local Distance = Offset.Magnitude
+		if Distance <= 0.01 then
+			return
+		end
+
+		local Speed = math.clamp(tonumber(FarmState.FlySpeed) or 300, 1, 350)
+		local Travel = math.min(Distance, Speed * math.max(DeltaTime, 0))
+		local Position = Root.Position + Offset.Unit * Travel
+		Root.CFrame = CFrame.lookAt(Position, MobRoot.Position)
 	end
 
 	local function AttackTarget(Target)
-		local char = Player.Character
-		if not char then
+		local FastAttack = App.State.FastAttack
+		if FastAttack and FastAttack.Active then
+			return
+		end
+		if os.clock() - RAM.LastSlowAttack < 0.65 then
 			return
 		end
 
-		local tool = char:FindFirstChildOfClass("Tool")
-		if not tool then
-			for _, t in ipairs(Player.Backpack:GetChildren()) do
-				if t:IsA("Tool") then
-					t.Parent = char
-					tool = t
-					break
+		RAM.LastSlowAttack = os.clock()
+		local Ok, Err = pcall(App.Modules.Hitter.SendHit, Target)
+		if not Ok then
+			SetStatus("AttackError: " .. tostring(Err))
+		end
+	end
+
+	local function Update()
+		if not FarmState.Active then
+			FarmState.Target = nil
+			FarmState.InRange = false
+			SetStatus("Idle")
+			return
+		end
+
+		local Character = Player.Character
+		local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+		if not Root then
+			FarmState.InRange = false
+			SetStatus("NoCharacter")
+			return
+		end
+
+		local Action, Reason = QuestManager.EnsureQuest()
+		if Action == "accepted" or Action == "switched"
+			or Action == "abandoned_boss" or Action == "abandoned_for_better" then
+			RAM.Target = nil
+		end
+
+		RAM.CurrentQuest = QuestManager.IsActive() and QuestManager.GetState().QuestName or nil
+		RAM.RequiredEnemy = QuestManager.GetEnemy()
+		if not RAM.CurrentQuest or not RAM.RequiredEnemy then
+			FarmState.Target = nil
+			FarmState.InRange = false
+			SetStatus("NoQuest: " .. tostring(Reason or "waiting"))
+			return
+		end
+
+		local Target = GetTarget()
+		local MobRoot = Target and Target:FindFirstChild("HumanoidRootPart")
+		local Humanoid = Target and Target:FindFirstChildOfClass("Humanoid")
+		if not Target or not MobRoot or not Humanoid or Humanoid.Health <= 0 then
+			RAM.Target = nil
+			FarmState.Target = nil
+			FarmState.InRange = false
+			SetStatus("NoEnemy: " .. RAM.RequiredEnemy)
+			return
+		end
+
+		FarmState.Target = Target
+		FarmState.InRange = (GetHoverPosition(MobRoot) - Root.Position).Magnitude <= 2
+		if FarmState.InRange then
+			SetStatus("Attacking: " .. Target.Name)
+			AttackTarget(Target)
+		else
+			SetStatus("Flying to: " .. Target.Name)
+		end
+	end
+
+	local HeartbeatConnection
+	local LastUpdate = 0
+
+	local function StartLoop()
+		if HeartbeatConnection then
+			return
+		end
+		HeartbeatConnection = RunService.Heartbeat:Connect(function(DeltaTime)
+			if not FarmState.Active then
+				return
+			end
+
+			if RAM.Target and RAM.Target.Parent then
+				local Ok, Err = pcall(MoveToTarget, RAM.Target, DeltaTime)
+				if not Ok then
+					SetStatus("MovementError: " .. tostring(Err))
 				end
 			end
-		end
-		if tool then
-			tool:Activate()
-		end
-	end
 
-	-- ============================================================
-	-- Main logic
-	-- ============================================================
-	local function Update()
-		if not App.State.Autofarm.Active then
-			RAM.Status = "Idle"
-			return
-		end
-
-		local char = Player.Character
-		local root = char and char:FindFirstChild("HumanoidRootPart")
-		if not root then
-			RAM.Status = "NoCharacter"
-			return
-		end
-
-		-- 1. Ensure quest (accept or switch on level-up)
-		local action, reason = QuestManager.EnsureQuest()
-		if action ~= "none" then
-			RAM.Status = action .. ":" .. (reason or "")
-			if
-				action == "accepted"
-				or action == "switched"
-				or action == "abandoned_boss"
-				or action == "abandoned_for_better"
-			then
-				RAM.Target = nil
-			end
-		end
-
-		RAM.CurrentQuest = GetCurrentQuest()
-		RAM.RequiredEnemy = GetRequiredEnemy()
-
-		if not RAM.CurrentQuest or not RAM.RequiredEnemy then
-			RAM.Status = "NoQuest:" .. (reason or "")
-			return
-		end
-
-		-- 2. Target
-		local target = GetTarget()
-		if not target then
-			RAM.Status = "NoEnemy:" .. RAM.RequiredEnemy
-			return
-		end
-
-		-- 3. Move / attack
-		local mobRoot = target:FindFirstChild("HumanoidRootPart")
-		if not mobRoot then
-			RAM.Target = nil
-			return
-		end
-
-		local dist = (mobRoot.Position - root.Position).Magnitude
-		if dist > 8 then
-			RAM.Status = "Moving"
-			MoveToTarget(target)
-		else
-			RAM.Status = "Attacking"
-			AttackTarget(target)
-		end
-	end
-
-	-- ============================================================
-	-- Heartbeat loop (start/stop via toggle)
-	-- ============================================================
-	local heartbeatConn = nil
-	local lastRun = 0
-
-	local function startLoop()
-		if heartbeatConn then
-			return
-		end
-		heartbeatConn = Services.RunService.Heartbeat:Connect(function()
-			if not App.State.Autofarm.Active then
-				return
-			end
-			if tick() - lastRun < 0.1 then
-				return
-			end
-			lastRun = tick()
-
-			local ok, err = pcall(Update)
-			if not ok then
-				RAM.Status = "Error:" .. tostring(err)
+			local Now = os.clock()
+			if Now - LastUpdate >= 0.1 then
+				LastUpdate = Now
+				local Ok, Err = pcall(Update)
+				if not Ok then
+					SetStatus("Error: " .. tostring(Err))
+				end
 			end
 		end)
 	end
 
-	local function stopLoop()
-		if heartbeatConn then
-			heartbeatConn:Disconnect()
-			heartbeatConn = nil
+	local function StopLoop()
+		if HeartbeatConnection then
+			HeartbeatConnection:Disconnect()
+			HeartbeatConnection = nil
 		end
+		FarmState.Target = nil
+		FarmState.InRange = false
 	end
 
-	-- ============================================================
-	-- UI
-	-- ============================================================
-	local FarmTab = Tab:Section({
-		Title = "Autofarm",
-	})
-
-	local LevelAutofarm = FarmTab:Toggle({
+	local LevelAutofarm = FarmSection:Toggle({
 		Title = "Level Autofarm",
-		Value = App.State.Autofarm.Active,
+		Value = FarmState.Active,
 		Callback = function(Enabled)
-			App.State.Autofarm.Active = Enabled
-			App.State.Autofarm.Type = "Level"
-
-			if QuestManager.SetEnabled then
-				QuestManager.SetEnabled(Enabled)
-			end
-
-			if not Enabled then
+			FarmState.Active = Enabled == true
+			FarmState.Type = "Level"
+			QuestManager.SetEnabled(FarmState.Active)
+			if FarmState.Active then
+				SetStatus("Starting")
+				StartLoop()
+			else
 				RAM.Target = nil
 				RAM.CurrentQuest = nil
 				RAM.RequiredEnemy = nil
-				RAM.Status = "Idle"
 				QuestManager.Reset()
-				stopLoop()
-			else
-				RAM.Status = "Starting"
-				startLoop()
+				StopLoop()
+				SetStatus("Idle")
 			end
 		end,
 	})
 
-	local result = {
+	local FlySpeed = FarmSection:Slider({
+		Title = "Fly speed",
+		Desc = "Maximum travel speed (1–350 studs per second).",
+		Value = {
+			Min = 1,
+			Max = 350,
+			Default = FarmState.FlySpeed,
+		},
+		Step = 1,
+		Callback = function(Value)
+			FarmState.FlySpeed = math.clamp(tonumber(Value) or 300, 1, 350)
+		end,
+	})
+
+	local HeightAboveTarget = FarmSection:Slider({
+		Title = "Height above NPC",
+		Desc = "Hover height while following the quest target.",
+		Value = {
+			Min = 5,
+			Max = 50,
+			Default = FarmState.HeightAboveTarget,
+		},
+		Step = 1,
+		Callback = function(Value)
+			FarmState.HeightAboveTarget = math.clamp(tonumber(Value) or 20, 5, 50)
+		end,
+	})
+
+	App.ConfigFiles:Register("Autofarm.Enabled", LevelAutofarm, false)
+	App.ConfigFiles:Register("Autofarm.FlySpeed", FlySpeed, 300)
+	App.ConfigFiles:Register("Autofarm.HeightAboveTarget", HeightAboveTarget, 20)
+
+	local Result = {
 		LevelAutofarm = LevelAutofarm,
+		FlySpeed = FlySpeed,
+		HeightAboveTarget = HeightAboveTarget,
 		RAM = RAM,
 		Update = Update,
+		Stop = function()
+			FarmState.Active = false
+			QuestManager.SetEnabled(false)
+			QuestManager.Reset()
+			StopLoop()
+			SetStatus("Idle")
+		end,
 	}
 
-	App._CombatBuilt = result
-	return result
+	App._AutofarmBuilt = Result
+	return Result
 end
 
-return Combat
+return Autofarm

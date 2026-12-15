@@ -1,89 +1,103 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local RegisterAttack_RAM = {
-	LastUse = 0,
-	Combo = 1,
+local Net = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"))
+local RegisterHitEvent = Net:RemoteEvent("RegisterHit", true)
+
+local ValidLimbNames = {
+	RightUpperArm = true,
+	RightLowerArm = true,
+	RightHand = true,
+	RightUpperLeg = true,
+	RightLowerLeg = true,
+	RightFoot = true,
+	LeftUpperArm = true,
+	LeftLowerArm = true,
+	LeftHand = true,
+	LeftUpperLeg = true,
+	LeftLowerLeg = true,
+	LeftFoot = true,
+	UpperTorso = true,
+	LowerTorso = true,
+	Torso = true,
+	Head = true,
+	ModelHitbox = true,
 }
 
-local _RAMRemotes = {
-	["RE/RegisterHit"] = ReplicatedStorage.Modules.Net["RE/RegisterHit"],
-	["RE/RegisterAttack"] = ReplicatedStorage.Modules.Net["RE/RegisterAttack"],
-}
+local HitThread = coroutine.create(function()
+	local Token = tostring(Players.LocalPlayer.UserId):sub(2, 4)
+		.. tostring(coroutine.running()):sub(11, 15)
 
-local hitThread = coroutine.create(function()
-	local Event = _RAMRemotes["RE/RegisterHit"]
-	local token = tostring(Players.LocalPlayer.UserId):sub(2, 4) .. tostring(coroutine.running()):sub(11, 15)
-
-	Event:FireServer(token)
+	RegisterHitEvent:FireServer(Token)
 
 	while true do
-		local targetLimb, hitData = coroutine.yield()
-		Event:FireServer(targetLimb, hitData, nil, token)
+		local TargetLimb, HitData = coroutine.yield()
+		RegisterHitEvent:FireServer(TargetLimb, HitData, nil, Token)
 	end
 end)
 
-local function RegisterAttack()
-	local Now = tick()
-
-	if Now - RegisterAttack_RAM.LastUse <= 0.5 then
-		return false
-	end
-
-	RegisterAttack_RAM.Combo += 1
-
-	if RegisterAttack_RAM.Combo > 5 then
-		RegisterAttack_RAM.Combo = 1
-	end
-
-	RegisterAttack_RAM.LastUse = Now
-
-	_RAMRemotes["RE/RegisterAttack"]:FireServer(0.5, RegisterAttack_RAM)
-
-	return true
+local Started, StartError = coroutine.resume(HitThread)
+if not Started then
+	warn("[Qwenzy] Could not initialize hit registration: " .. tostring(StartError))
 end
 
-local function resolveLimb(target)
-	if typeof(target) ~= "Instance" then
-		return nil
-	end
-	if target:IsA("BasePart") then
-		return target
-	end
-	if target:IsA("Model") then
-		return target:FindFirstChildWhichIsA("BasePart")
-	end
-	return nil
-end
-
-local function SendHit(target)
-	local limbs = {}
-
-	if typeof(target) == "Instance" then
-		local limb = resolveLimb(target)
-		if limb then
-			table.insert(limbs, limb)
-		end
-	elseif typeof(target) == "table" then
-		for _, item in ipairs(target) do
-			local limb = resolveLimb(item)
-			if limb then
-				table.insert(limbs, limb)
-			end
-		end
-	end
-
-	if #limbs == 0 then
+local function AddTargetParts(Target, Parts, Seen)
+	if typeof(Target) ~= "Instance" then
 		return
 	end
 
-	local first = table.remove(limbs, 1)
+	if Target:IsA("BasePart") then
+		if ValidLimbNames[Target.Name] and not Seen[Target] then
+			Seen[Target] = true
+			table.insert(Parts, Target)
+		end
+		return
+	end
 
-	RegisterAttack()
-	task.wait()
-	coroutine.resume(hitThread, first, limbs)
+	if not Target:IsA("Model") then
+		return
+	end
+
+	for LimbName in pairs(ValidLimbNames) do
+		local Part = Target:FindFirstChild(LimbName, true)
+		if Part and Part:IsA("BasePart") and not Seen[Part] then
+			Seen[Part] = true
+			table.insert(Parts, Part)
+		end
+	end
 end
 
-coroutine.resume(hitThread)
+local function SendHit(Target)
+	local Parts = {}
+	local Seen = {}
 
-return { SendHit = SendHit, RegisterAttack = RegisterAttack }
+	if typeof(Target) == "table" then
+		for _, Item in ipairs(Target) do
+			AddTargetParts(type(Item) == "table" and Item.Model or Item, Parts, Seen)
+		end
+	else
+		AddTargetParts(Target, Parts, Seen)
+	end
+
+	if #Parts == 0 then
+		return false, "No supported hit parts found on target."
+	end
+
+	for _, Part in ipairs(Parts) do
+		RegisterHitEvent:FireServer(Part)
+	end
+
+	local PrimaryPart = table.remove(Parts, 1)
+	task.wait()
+
+	local Resumed, ResumeError = coroutine.resume(HitThread, PrimaryPart, Parts)
+	if not Resumed then
+		warn("[Qwenzy] Hit registration failed: " .. tostring(ResumeError))
+		return false, tostring(ResumeError)
+	end
+	return true
+end
+
+return {
+	SendHit = SendHit,
+}
